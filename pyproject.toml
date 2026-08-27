@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartreferee"
+version = "0.1.0"
+description = "Rule-grounded detection of traveling violations in basketball footage"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Tim Lee" }]
+keywords = ["computer-vision", "sports-analytics", "pose-estimation", "basketball"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+    "Private :: Do Not Upload",
+]
+
+# Ranges here, exact versions in requirements.lock.txt. The ranges say what the
+# code is compatible with; the lock file says what it was last verified against.
+#
+# opencv is deliberately absent: scenedetect requires the `opencv-python`
+# distribution by name and offers no headless extra, so asking for
+# `opencv-python-headless` here installs *both*. They unpack into the same `cv2`
+# package directory and corrupt each other -- removing one leaves an unimportable
+# module. The Dockerfile installs the handful of system libraries the GUI-enabled
+# wheel needs instead.
+dependencies = [
+    "scenedetect>=0.6.4,<0.8",
+    "numpy>=1.26,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0,<10",
+    "pytest-cov>=5.0,<8",
+    "ruff>=0.6,<1.0",
+]
+
+[project.scripts]
+smartref = "smartref.cli:main"
+
+[project.urls]
+Repository = "https://github.com/SL1MLEE/SmartReferee"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Tests that shell out to ffmpeg are marked so they can be skipped where it is
+# not installed; everything else is pure and runs anywhere.
+markers = [
+    "ffmpeg: requires the ffmpeg and ffprobe binaries on PATH",
+]
+addopts = "-q --strict-markers"
+
+[tool.ruff]
+line-length = 90
+src = ["src", "tests"]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle
+    "F",    # pyflakes
+    "I",    # import sorting
+    "UP",   # pyupgrade
+    "B",    # bugbear
+    "SIM",  # simplifications
+]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests reach into private helpers deliberately to cover reconciliation logic.
+"tests/*" = ["E501"]

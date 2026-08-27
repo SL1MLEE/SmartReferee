@@ -1,0 +1,20 @@
+# Exact runtime dependency versions, last verified 2026-08-27 on Python 3.11.
+#
+# pyproject.toml declares compatible *ranges* -- what the code is written
+# against. This file pins the exact closure the pipeline was last verified with,
+# and is what the Dockerfile installs, so an image built months from now behaves
+# the way the one built today does.
+#
+# Regenerate after changing a dependency range:
+#     python -m venv /tmp/lock && /tmp/lock/bin/pip install -e . \
+#         && /tmp/lock/bin/pip freeze --exclude-editable > requirements.lock.txt
+#
+# Development tools (pytest, ruff) are deliberately not pinned here; they are
+# declared in pyproject's [dev] extra and are not part of the runtime image.
+
+click==8.5.0
+numpy==2.4.6
+opencv-python==5.0.0.93
+platformdirs==4.11.4
+scenedetect==0.7.1
+tqdm==4.70.0

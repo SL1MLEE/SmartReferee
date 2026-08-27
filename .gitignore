@@ -1,0 +1,36 @@
+# Video data is never committed: the source footage is licensed material, and
+# clips are reproducible from a source plus its manifest. Keep the manifest and
+# annotation CSVs (they are the work); regenerate the pixels.
+data/**
+!data/**/
+!data/**/*.md
+!data/**/*.csv
+!data/**/manifest.json
+
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.webm
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.env
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.mypy_cache/
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
