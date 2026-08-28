@@ -24,6 +24,13 @@ from collections.abc import Sequence
 from fractions import Fraction
 from pathlib import Path
 
+from .annotate import (
+    AnnotationRunError,
+    clips_to_annotate,
+    run_annotation_session,
+)
+from .annotations import AnnotationError, AnnotationStore, sort_events
+from .manifest import ClipManifest, ManifestError
 from .segments import Segment
 from .splitter import SplitConfig, SplitError, cut_segments, discover_segments
 from .strategies import write_segments_csv
@@ -36,6 +43,7 @@ logger = logging.getLogger("smartref")
 
 DEFAULT_OUTPUT_DIR = Path("data/clips")
 MANIFEST_FILENAME = "manifest.json"
+DEFAULT_ANNOTATIONS_PATH = Path("data/annotations/events.csv")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -54,6 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
     _add_probe_parser(subparsers)
     _add_split_parser(subparsers)
+    _add_annotate_parser(subparsers)
     return parser
 
 
@@ -229,6 +238,81 @@ def _add_split_parser(subparsers) -> None:
     )
 
 
+def _add_annotate_parser(subparsers) -> None:
+    annotate = subparsers.add_parser(
+        "annotate",
+        help="step through clips and label gather/step/pivot events",
+        description=(
+            "Review clips frame by frame and record the events the traveling "
+            "rule turns on. Frames are indexed within the clip, where frame 0 is "
+            "the clip's first frame -- never a source-video frame number and "
+            "never a timestamp. Events are written to the CSV as they are made, "
+            "so an interrupted session keeps everything labelled so far, and a "
+            "re-run resumes at the first unlabelled clip."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Keys:\n"
+            "  j / k        step back / forward one frame\n"
+            "  J / K        jump 10 frames back / forward\n"
+            "  , / .        first / last frame\n"
+            "  space        play / pause\n"
+            "  g s p        tag gather / step / pivot at this frame\n"
+            "  l / r / b    active foot: left / right / blank\n"
+            "  1-9          active player\n"
+            "  u            undo last tag in this clip\n"
+            "  n            save and go to the next clip\n"
+            "  q            save and quit\n"
+            "  ? or h       toggle help overlay\n"
+        ),
+    )
+    annotate.add_argument(
+        "-m",
+        "--manifest",
+        type=Path,
+        default=DEFAULT_OUTPUT_DIR / MANIFEST_FILENAME,
+        help=(
+            "clip manifest written by 'smartref split' "
+            f"(default: {DEFAULT_OUTPUT_DIR / MANIFEST_FILENAME})"
+        ),
+    )
+    annotate.add_argument(
+        "-a",
+        "--annotations",
+        type=Path,
+        default=DEFAULT_ANNOTATIONS_PATH,
+        help=f"annotation CSV to append to (default: {DEFAULT_ANNOTATIONS_PATH})",
+    )
+    annotate.add_argument(
+        "--relabel",
+        action="append",
+        metavar="CLIP_ID",
+        help=(
+            "re-label a specific clip, discarding its existing events. Repeat "
+            "for several clips. Without this, clips that already have events are "
+            "skipped."
+        ),
+    )
+    annotate.add_argument(
+        "--max-width",
+        type=int,
+        default=960,
+        help=(
+            "longest edge of the review window; clips are scaled down for "
+            "display only, never for the labels (default: 960)"
+        ),
+    )
+    annotate.add_argument(
+        "--list",
+        action="store_true",
+        dest="list_only",
+        help=(
+            "report labelling progress and exit without opening a window. "
+            "Works without a display."
+        ),
+    )
+
+
 def _configure_logging(*, verbose: bool, quiet: bool) -> None:
     """Set up console logging at the level the flags ask for."""
     level = logging.DEBUG if verbose else logging.WARNING if quiet else logging.INFO
@@ -386,6 +470,104 @@ def cmd_split(args: argparse.Namespace) -> int:
     return 0 if report.ok else 1
 
 
+def _format_event_sequence(events: Sequence) -> str:
+    """Render a clip's events in time order, grouped by player.
+
+    Time order rather than the file's append order, because the point of reading
+    this back is to eyeball whether the sequence makes sense: a gather followed
+    by two steps looks right, three steps is the violation, and a step with no
+    gather before it is a labelling mistake worth spotting.
+    """
+    by_player: dict[str, list] = {}
+    for event in sort_events(events):
+        by_player.setdefault(event.player_id, []).append(event)
+
+    parts = []
+    for player_id in sorted(by_player):
+        marks = " ".join(
+            f"{e.event.value[0].upper()}@{e.frame}"
+            + (f"/{e.foot.value[0].upper()}" if e.foot else "")
+            for e in by_player[player_id]
+        )
+        parts.append(f"P{player_id}: {marks}")
+    return "  |  ".join(parts)
+
+
+def _print_annotation_progress(
+    manifest: ClipManifest, store: AnnotationStore, pending: Sequence
+) -> None:
+    """Print per-clip labelling progress and the events recorded so far."""
+    print()
+    print(f"{'clip_id':<34}  {'frames':>7}  {'events':>6}  sequence")
+    print("-" * 92)
+    for clip in manifest.clips:
+        events = store.events_for_clip(clip.clip_id)
+        sequence = _format_event_sequence(events) if events else "-- unlabelled --"
+        print(f"{clip.clip_id:<34}  {clip.frame_count:>7}  {len(events):>6}  {sequence}")
+    print("-" * 92)
+    print(
+        f"{len(manifest.clips) - len(pending)}/{len(manifest.clips)} clip(s) labelled, "
+        f"{len(store)} event(s) total"
+    )
+
+
+def cmd_annotate(args: argparse.Namespace) -> int:
+    """Review clips and record gather/step/pivot events."""
+    try:
+        manifest = ClipManifest.load(args.manifest)
+    except ManifestError as exc:
+        raise AnnotationRunError(
+            f"{exc}. Run 'smartref split' first to produce a manifest."
+        ) from exc
+
+    if not manifest.clips:
+        raise AnnotationRunError(f"{args.manifest} lists no clips")
+
+    store = AnnotationStore.open(args.annotations)
+    pending = clips_to_annotate(manifest, store, relabel=args.relabel)
+
+    if args.list_only:
+        _print_annotation_progress(manifest, store, pending)
+        return 0
+
+    if not pending:
+        print(
+            f"All {len(manifest.clips)} clip(s) in {args.manifest} already have "
+            f"events in {args.annotations}."
+        )
+        print("Use --relabel CLIP_ID to redo one, or --list to see progress.")
+        return 0
+
+    # Only now, once a session is definitely starting, discard the events of
+    # clips being re-labelled -- so --list and a failed startup stay read-only.
+    if args.relabel:
+        for clip_id in args.relabel:
+            removed = store.remove_clip(clip_id)
+            if removed:
+                logger.info("cleared %d existing event(s) from %s", removed, clip_id)
+
+    print(f"{len(pending)} clip(s) to label. Press ? in the window for keys, q to quit.")
+
+    result = run_annotation_session(
+        manifest,
+        args.manifest,
+        store,
+        pending,
+        max_width=args.max_width,
+    )
+
+    print()
+    print(f"clips reviewed : {result.clips_seen}")
+    print(f"clips labelled : {result.clips_labelled}")
+    print(f"events added   : {result.events_added}")
+    print(f"annotations    : {args.annotations}")
+
+    remaining = clips_to_annotate(manifest, store, relabel=None)
+    if remaining:
+        print(f"remaining      : {len(remaining)} clip(s) still unlabelled")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Parse arguments and dispatch, converting expected failures into exit codes.
 
@@ -396,10 +578,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _configure_logging(verbose=args.verbose, quiet=args.quiet)
 
-    handlers = {"probe": cmd_probe, "split": cmd_split}
+    handlers = {"probe": cmd_probe, "split": cmd_split, "annotate": cmd_annotate}
     try:
         return handlers[args.command](args)
-    except (SplitError, FFmpegError) as exc:
+    except (SplitError, FFmpegError, AnnotationError, AnnotationRunError) as exc:
         # Expected, actionable failures: report the message, not a traceback.
         logger.error("error: %s", exc)
         return 1

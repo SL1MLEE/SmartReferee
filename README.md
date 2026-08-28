@@ -16,14 +16,14 @@ Built as a sequence of stages, each consuming the previous stage's manifest.
 | Stage | What it does | State |
 |---|---|---|
 | **1. Ingestion** | Source video → play-level clips + manifest | **Implemented** |
-| 2. Annotation | Clips → gather/step/pivot event labels | Next |
-| 3. Pose extraction | Clips → per-frame keypoints per tracked player | Planned |
+| **2. Annotation** | Clips → gather/step/pivot event labels | **Implemented** |
+| 3. Pose extraction | Clips → per-frame keypoints per tracked player | Next |
 | 4. Features | Keypoints → foot-contact and gather features | Planned |
 | 5a. Rule baseline | Features → step count → call, straight from the rule | Planned |
 | 5b. Temporal model | Keypoint sequence → call (TCN/LSTM), compared to 5a | Planned |
 | 6. Demo | Gradio upload → annotated video with call + confidence | Planned |
 
-Only stage 1 exists today. It is documented here in full; the rest is roadmap.
+Stages 1 and 2 exist today and are documented here in full; the rest is roadmap.
 
 ---
 
@@ -140,6 +140,134 @@ You get one `.mp4` per play plus a `manifest.json`.
 
 ---
 
+## Stage 2: Annotation
+
+Steps through each clip frame by frame and records the events the rule turns on.
+
+```bash
+smartref annotate                      # uses data/clips/manifest.json
+smartref annotate --list               # progress report, no window needed
+smartref annotate --relabel game_000375_000454
+```
+
+### What gets labelled, and why not just travel/legal
+
+The output is **not** a binary travel/legal flag. A binary label throws away the
+only thing that makes the call checkable: the rule is about a *count of foot
+contacts after the gather*, so the labels record those contacts individually.
+
+That buys three things a binary label cannot. The rule-based baseline has
+something to be right or wrong about event by event rather than only at the end.
+A disagreement between the baseline and the trained model can be traced to a
+specific missed step instead of being a mystery. And the same labels serve both
+— training a temporal model and evaluating a rule engine.
+
+The travel/legal call is then *derived* from the events rather than asserted:
+more than two steps after the gather is a violation.
+
+### Schema
+
+`data/annotations/events.csv`, one row per event:
+
+| Column | Meaning |
+|---|---|
+| `clip_id` | Matches the manifest's `clip_id`. |
+| `event` | `gather`, `step`, or `pivot`. |
+| `frame` | Frame index **within the clip** — frame 0 is the clip's first frame. Never a source-video frame number, never a timestamp. |
+| `player_id` | Which player, so a clip with several is unambiguous. |
+| `foot` | `left`, `right`, or blank. Meaningful for steps and pivots only. |
+| `note` | Free text. |
+
+```csv
+clip_id,event,frame,player_id,foot,note
+game_000375_000454,gather,12,1,,drive from the wing
+game_000375_000454,step,18,1,left,
+game_000375_000454,step,26,1,right,
+game_000375_000454,step,33,1,right,third step - travel
+```
+
+Frame indices only mean anything because Stage 1 guarantees clip frame N is the
+frame that was requested. The two stages are one contract: break the cut and
+every label made against it becomes wrong without looking wrong.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| `j` / `k` | Step back / forward one frame |
+| `J` / `K` | Jump 10 frames back / forward |
+| `,` / `.` | First / last frame |
+| `space` | Play / pause |
+| `g` | Tag **gather** at this frame |
+| `s` | Tag **step** at this frame |
+| `p` | Tag **pivot** at this frame |
+| `l` / `r` / `b` | Active foot: left / right / blank |
+| `1`–`9` | Active player |
+| `u` | Undo the last tag in this clip |
+| `n` | Save and go to the next clip |
+| `q` | Save and quit |
+| `?` or `h` | Toggle the key overlay |
+
+Foot and player are *modes*, shown in the on-screen header: `s` records a step
+with whatever foot is currently active. Letter keys are the documented bindings
+because they behave identically everywhere; arrow keys are mapped too, but their
+codes vary between OpenCV's GTK, Qt and Win32 backends.
+
+### What it refuses, and what it merely warns about
+
+The split is deliberate. **Rejections** are things that would make the data
+wrong:
+
+- a frame outside the clip's known length, checked against the manifest;
+- a `step` with no `gather` at or before it *for that player* — there is nothing
+  to count from, so the step is meaningless;
+- a foot on a `gather`, which is when control is gained, not a floor contact;
+- an exact duplicate, which is almost always a double-tapped key.
+
+**Warnings** are things that are merely surprising, and the important one is the
+third step. That is the violation this project exists to detect, so blocking it
+would make travels unlabellable. It is recorded, and the tool says what it saw.
+A `pivot` with no preceding gather warns rather than rejects, since a labeller
+may legitimately be working backwards through a clip.
+
+A rejected tag reports itself in the window and the session carries on — pressing
+`s` before marking the gather is an ordinary mistake, not a reason to lose a
+session.
+
+### Resume
+
+Events are written and fsynced **as each one is made**, so a session that is
+killed keeps everything labelled up to that moment. On the next run, clips that
+already have events are skipped and labelling picks up at the first unlabelled
+one. `--relabel CLIP_ID` redoes a specific clip, discarding its existing events;
+`--list` reports progress and works without a display:
+
+```
+clip_id                              frames  events  sequence
+--------------------------------------------------------------------------------
+game_000008_000065                       57       4  P1: G@12 S@18/L S@26/R S@33/R
+game_000113_000170                       57       0  -- unlabelled --
+```
+
+That sequence view is the quickest way to spot a bad label: a gather followed by
+two steps looks right, three steps is the travel, and a step with no gather in
+front of it is a mistake.
+
+### Seeking
+
+The clip is decoded once into memory rather than seeked per frame.
+`cv2.CAP_PROP_POS_FRAMES` is unreliable on long-GOP H.264 and can land on a
+neighbouring frame, and a labeller stepping back and forth across a gather needs
+frame N to be the same picture every time. Frames are held JPEG-encoded at
+display resolution, so a few hundred frames cost tens of megabytes rather than
+hundreds. Display scaling never touches the labels, which are frame indices.
+
+The frame count is checked against the manifest on load. A clip that disagrees
+cannot be labelled safely, so it is refused rather than labelled against frames
+that are not there.
+
+---
+
 ## Design decisions
 
 The choices worth explaining, because each one prevents a specific silent
@@ -218,9 +346,16 @@ ruff check src tests
 ruff format src tests
 ```
 
-**249 tests.** The pure logic — frame arithmetic, interval shaping, manifest
-round-trips, CSV reconciliation — has no third-party imports and runs anywhere.
-Integration tests are marked `ffmpeg` and shell out to the real binaries.
+**357 tests, 304 of which need no ffmpeg.** The pure logic — frame arithmetic,
+interval shaping, manifest round-trips, CSV reconciliation, annotation
+validation, and the review tool's keybindings and state machine — has no
+third-party imports and runs anywhere. Integration tests are marked `ffmpeg` and
+shell out to the real binaries.
+
+The annotation tool is structured so that almost all of it is testable without a
+display: keys map to a `Command`, and `handle_command` applies one to the review
+state and the store. Only the OpenCV window and the drawing code are untested,
+and they contain no logic.
 
 The suite is built around one central test. Verifying a cut is *frame-accurate*
 needs more than counting frames, since a cut offset by ten frames still produces
@@ -255,17 +390,20 @@ environment as "which numpy".
 
 ```
 src/smartref/
-├── timing.py       # frame <-> time arithmetic          (pure)
-├── segments.py     # frame intervals and their shaping  (pure)
-├── manifest.py     # the ingestion output contract      (pure)
+├── timing.py       # frame <-> time arithmetic            (pure)
+├── segments.py     # frame intervals and their shaping    (pure)
+├── manifest.py     # the ingestion output contract        (pure)
+├── annotations.py  # event schema, validation, CSV store  (pure)
 ├── video.py        # ffmpeg/ffprobe adapter
 ├── strategies.py   # shot detection, timestamp sheets
-├── splitter.py     # orchestration
+├── splitter.py     # stage 1 orchestration
+├── annotate.py     # stage 2 review loop + state machine
 └── cli.py          # command line
 ```
 
 The pure modules hold the logic worth testing exhaustively; I/O is confined to
-`video.py` so the rest of the package deals in dataclasses.
+`video.py` and the rendering half of `annotate.py`, so the rest of the package
+deals in dataclasses.
 
 ---
 

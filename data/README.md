@@ -18,7 +18,23 @@ data/
 │   ├── manifest.json                    # ingestion output       (committed)
 │   ├── game_000375_000454.mp4           # one clip per play      (ignored)
 │   └── ...
-└── annotations/    # event labels, added in stage 2              (committed)
+└── annotations/
+    └── events.csv  # gather/step/pivot labels, stage 2           (committed)
+```
+
+## The annotation file
+
+`data/annotations/events.csv` is the labelling work itself and the most valuable
+thing in the repository — clips can be re-cut from a source in minutes, but the
+labels represent a human watching footage frame by frame.
+
+It is written incrementally: every event is flushed to disk as it is made, so an
+interrupted session loses nothing. Its `frame` column is an index **within the
+clip**, which only means anything alongside the manifest that produced that clip.
+Committing the two together is what keeps the labels interpretable.
+
+```bash
+smartref annotate --list    # what is labelled so far
 ```
 
 ## Reproducing the clips
